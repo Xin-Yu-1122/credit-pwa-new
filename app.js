@@ -2,6 +2,12 @@
 // 信用卡記帳 PWA - 主邏輯
 // ─────────────────────────────────────────────────────────────
 // 版本歷史
+// v3.6.7  2026-12-03  修正（小更動）：
+//   - 試算表資料區加列後，小計/總計/已匯入/待繳列整體下移（55→63 等），
+//     原本寫死 row55~58 導致已結帳/已繳費與金額全部讀寫錯位
+//   - 改為自動偵測：第一個含 =SUM( 公式的列 = 小計列(SUBROW)，其後依序為
+//     總計、已匯入、待繳；資料列範圍 row4 ~ 小計列前一列。舊版面(55)與新版面皆可
+//
 // v3.6.6  2026-10-13  修正（小更動）：
 //   - 修正「三不五時被要求重新登入」：原本 refresh 只要失敗一次（手機剛開網路還沒連上、
 //     Worker 暫時沒回應）就 clearTokens() 刪掉 refresh token，只能重新登入
@@ -97,7 +103,7 @@
 
 const CLIENT_ID = '144262693536-poq7p69eo0aqr3r0onjafrd2f1rfrmg3.apps.googleusercontent.com';
 const SCOPES = 'https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file';
-const APP_VERSION = 'v3.6.6';
+const APP_VERSION = 'v3.6.7';
 
 // 9 個銀行（用於儀表板顯示與計算）
 // totalCol = 該銀行總計欄(row 56)；paidCol/accBalCol = 在 row 57 該銀行的「已匯入」「帳戶餘額」位置
@@ -1033,6 +1039,32 @@ async function loadCurrentMonth() {
   }
 }
 
+// 小計列位置（1-based）：第一個含 SUM 公式的列（資料列只有手填值）。
+// 舊版面 = 55；在資料區加列後會自動下移。總計=+1、已匯入=+2、待繳=+3。
+const SUBROW = {};
+function findSubRowIn(rowDataArr) {
+  for (let i = 3; i < rowDataArr.length; i++) {
+    for (const c of rowDataArr[i]?.values || []) {
+      if (/^=\s*SUM\(/i.test(c?.userEnteredValue?.formulaValue || '')) return i + 1;
+    }
+  }
+  return 55;
+}
+async function getSubRow(monthKey) {
+  if (SUBROW[monthKey]) return SUBROW[monthKey];
+  try {
+    const r = await retryWithAuth(() => gapi.client.sheets.spreadsheets.get({
+      spreadsheetId: SHEET_ID,
+      ranges: [`${monthKey}!A1:BL100`],
+      fields: 'sheets.data.rowData.values.userEnteredValue.formulaValue',
+    }));
+    SUBROW[monthKey] = findSubRowIn(r.result.sheets?.[0]?.data?.[0]?.rowData || []);
+  } catch (e) {
+    return 55;
+  }
+  return SUBROW[monthKey];
+}
+
 // 實際打 API 並 parse 資料 + 寫入快取
 async function fetchAndParseMonth(monthKey) {
   if (LOADING_MONTH) return; // 避免並發
@@ -1041,16 +1073,17 @@ async function fetchAndParseMonth(monthKey) {
     // 抓 A1:BL58：含標題列(1-3)、資料(4-53)、折抵(54)、小計(55)、總計(56)、餘額(57)、已匯入(58)
     const r = await retryWithAuth(() => gapi.client.sheets.spreadsheets.get({
       spreadsheetId: SHEET_ID,
-      ranges: [`${monthKey}!A1:BL58`],
-      fields: 'sheets.data.rowData.values(formattedValue,effectiveValue,effectiveFormat.backgroundColor)',
+      ranges: [`${monthKey}!A1:BL100`],
+      fields: 'sheets.data.rowData.values(formattedValue,effectiveValue,userEnteredValue.formulaValue,effectiveFormat.backgroundColor)',
     }));
     const sheetData = r.result.sheets?.[0]?.data?.[0];
     const rowDataArr = sheetData?.rowData || [];
+    SUBROW[monthKey] = findSubRowIn(rowDataArr);
 
-    // 解析成 [58 列][64 欄] 的 values 與 backgrounds（rowsFull[0] = 第 1 行）
+    // 解析成 [100 列][64 欄] 的 values 與 backgrounds（rowsFull[0] = 第 1 行）
     const rowsFull = [];
     const bgsFull = [];
-    for (let i = 0; i < 58; i++) {
+    for (let i = 0; i < 100; i++) {
       const cells = rowDataArr[i]?.values || [];
       const rv = [], rb = [];
       for (let j = 0; j < 64; j++) {
@@ -1251,6 +1284,7 @@ function parseMonthDataDynamic(rowsFull, bgsFull, struct, monthKey) {
   // row55小計=rowsFull[54], row56總計=rowsFull[55]
   // row57餘額=rowsFull[56], row58已匯入=rowsFull[57]
 
+  const S = SUBROW[monthKey] || 55; // 小計列(1-based)；總計=S+1、已匯入=S+2、待繳=S+3
   struct.banks.forEach(bank => {
     let total = 0, rebate = 0, install = 0;
 
@@ -1258,7 +1292,7 @@ function parseMonthDataDynamic(rowsFull, bgsFull, struct, monthKey) {
       const cIdx = card.colIdx;
       const aIdx = cIdx + 1, nIdx = cIdx + 2, ccIdx = cIdx + 3;
       const items = [];
-      for (let i = 0; i < 51; i++) { // row4~54 = 51 列
+      for (let i = 0; i < S - 4; i++) { // row4 ~ 小計列前一列
         const r = rowsFull[3 + i] || [];
         const _dRaw = (r[cIdx] === '' || r[cIdx] == null) ? '' : r[cIdx];
         const _d = normalizeDateCell(_dRaw, monthKey);
@@ -1295,15 +1329,15 @@ function parseMonthDataDynamic(rowsFull, bgsFull, struct, monthKey) {
     //   現金特殊：A56=總計(顯示用)、A57=目前現金，無待繳/已匯入概念
     let paid = 0, pending = 0, accBalRaw = 0, accBal = 0, isPaidCheck = false, isBilledCheck = false;
     if (bank.key === 'cash') {
-      const cashTotal = parseAmount((rowsFull[55] || [])[0]); // A56
+      const cashTotal = parseAmount((rowsFull[S] || [])[0]); // 總計列 A 欄
       if (cashTotal != null) total = cashTotal;
-      accBalRaw = parseAmount((rowsFull[56] || [])[0]) || 0;   // A57 = 目前現金
+      accBalRaw = parseAmount((rowsFull[S + 1] || [])[0]) || 0;   // 下一列 A 欄 = 目前現金
       accBal = accBalRaw;
       paid = 0;
       pending = 0;
     } else {
-      paid = parseAmount((rowsFull[56] || [])[bank.colIdx]) || 0; // row57 = 已匯入
-      const r58 = parseAmount((rowsFull[57] || [])[bank.colIdx]) || 0; // row58 = 待繳款餘額
+      paid = parseAmount((rowsFull[S + 1] || [])[bank.colIdx]) || 0; // S+2 列 = 已匯入
+      const r58 = parseAmount((rowsFull[S + 2] || [])[bank.colIdx]) || 0; // S+3 列 = 待繳款餘額
       if (r58 >= 0) {
         pending = r58;
         accBalRaw = 0;
@@ -1313,9 +1347,9 @@ function parseMonthDataDynamic(rowsFull, bgsFull, struct, monthKey) {
         accBalRaw = r58;          // 負數
         accBal = Math.abs(r58);   // 帳戶餘額（取絕對值）
       }
-      const r56bg = (bgsFull[55] || [])[bank.colIdx];
+      const r56bg = (bgsFull[S] || [])[bank.colIdx]; // 總計列 = 已繳費
       isPaidCheck = isPaidGray(r56bg);
-      const r55bg = (bgsFull[54] || [])[bank.colIdx]; // row55 銀行起始欄背景色 = 已結帳
+      const r55bg = (bgsFull[S - 1] || [])[bank.colIdx]; // 小計列 銀行起始欄背景色 = 已結帳
       isBilledCheck = isBilledColor(r55bg);
     }
     // total 已含負的抵扣回饋（試算表小計公式自行處理），net 不再額外扣 rebate
@@ -1744,12 +1778,13 @@ function recentMonthScope() {
 async function fetchMonthEntries(monthKey) {
   const r = await retryWithAuth(() => gapi.client.sheets.spreadsheets.get({
     spreadsheetId: SHEET_ID,
-    ranges: [`${monthKey}!A1:BL54`],
-    fields: 'sheets.data.rowData.values(formattedValue,effectiveValue,effectiveFormat.backgroundColor)',
+    ranges: [`${monthKey}!A1:BL100`],
+    fields: 'sheets.data.rowData.values(formattedValue,effectiveValue,userEnteredValue.formulaValue,effectiveFormat.backgroundColor)',
   }));
   const rowDataArr = r.result.sheets?.[0]?.data?.[0]?.rowData || [];
+  const S = SUBROW[monthKey] = findSubRowIn(rowDataArr);
   const rowsFull = [], bgsFull = [];
-  for (let i = 0; i < 54; i++) {
+  for (let i = 0; i < S; i++) {
     const cells = rowDataArr[i]?.values || [];
     const rv = [], rb = [];
     for (let j = 0; j < 64; j++) {
@@ -1771,7 +1806,7 @@ async function fetchMonthEntries(monthKey) {
     const bankName = b.name.split('(')[0].split('（')[0].trim();
     b.cards.forEach(card => {
       const cIdx = card.colIdx, aIdx = cIdx + 1, nIdx = cIdx + 2, ccIdx = cIdx + 3;
-      for (let i = 0; i < 51; i++) {
+      for (let i = 0; i < S - 4; i++) {
         const rr = rowsFull[3 + i] || [];
         const raw = (rr[cIdx] === '' || rr[cIdx] == null) ? '' : rr[cIdx];
         const amt = parseAmount(rr[aIdx]);
@@ -2143,9 +2178,10 @@ async function fetchStructureOf(monthKey) {
 // 用欄位字母找該欄第一個空 row（4~53）
 async function findEmptyRowByCol(monthKey, col) {
   try {
-    const r = await sheetGet(SHEET_ID, `${monthKey}!${col}4:${col}53`);
+    const S = await getSubRow(monthKey);
+    const r = await sheetGet(SHEET_ID, `${monthKey}!${col}4:${col}${S - 1}`);
     const vals = r.result.values || [];
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < S - 4; i++) {
       const v = vals[i]?.[0];
       if (v === '' || v == null) return i + 4;
     }
@@ -2159,11 +2195,11 @@ async function findEmptyRowByCol(monthKey, col) {
 async function findEmptyRowRemote(monthKey, bankKey) {
   const bank = getCards().find(b => b.key === bankKey);
   if (!bank) return null;
-  const range = `${monthKey}!${bank.col}4:${bank.col}53`;
   try {
-    const r = await sheetGet(SHEET_ID, range);
+    const S = await getSubRow(monthKey);
+    const r = await sheetGet(SHEET_ID, `${monthKey}!${bank.col}4:${bank.col}${S - 1}`);
     const vals = r.result.values || [];
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < S - 4; i++) {
       const v = vals[i]?.[0];
       if (v === '' || v == null) return i + 4;
     }
@@ -2314,9 +2350,10 @@ async function ensureBilledState(monthKey) {
   if (!monthKey || BILLED_STATE[monthKey] !== undefined) return;
   if (!SHEET_ID || !GAPI_READY) return;
   try {
+    const S = await getSubRow(monthKey);
     const r = await retryWithAuth(() => gapi.client.sheets.spreadsheets.get({
       spreadsheetId: SHEET_ID,
-      ranges: [`${monthKey}!A1:BL2`, `${monthKey}!A55:BL55`],
+      ranges: [`${monthKey}!A1:BL2`, `${monthKey}!A${S}:BL${S}`],
       fields: 'sheets.data.rowData.values(formattedValue,effectiveValue,effectiveFormat.backgroundColor)',
     }));
     const dataArr = r.result.sheets?.[0]?.data || [];
@@ -2379,13 +2416,14 @@ async function toggleBilled(bankKey, checked) {
     const sheetId = sheet.properties.sheetId;
     const totalIdx = colToIdx(bank.totalCol);
     const bgColor = checked ? {red:1, green:0.9490, blue:0.8} : {red:1, green:1, blue:1}; // #FFF2CC or white
+    const S = await getSubRow(CURRENT_MONTH);
 
     await retryWithAuth(() => gapi.client.sheets.spreadsheets.batchUpdate({
       spreadsheetId: SHEET_ID,
       resource: {
         requests: [{
           repeatCell: {
-            range: {sheetId, startRowIndex: 54, endRowIndex: 55, startColumnIndex: totalIdx, endColumnIndex: totalIdx + 1},
+            range: {sheetId, startRowIndex: S - 1, endRowIndex: S, startColumnIndex: totalIdx, endColumnIndex: totalIdx + 1},
             cell: {userEnteredFormat: {backgroundColor: bgColor}},
             fields: 'userEnteredFormat.backgroundColor',
           }
@@ -2419,13 +2457,14 @@ async function togglePaid(bankKey, checked) {
     const sheetId = sheet.properties.sheetId;
     const totalIdx = colToIdx(bank.totalCol);
     const bgColor = checked ? {red:0.7176, green:0.7176, blue:0.7176} : {red:1, green:1, blue:1}; // #b7b7b7 or white
+    const S = await getSubRow(CURRENT_MONTH);
 
     await retryWithAuth(() => gapi.client.sheets.spreadsheets.batchUpdate({
       spreadsheetId: SHEET_ID,
       resource: {
         requests: [{
           repeatCell: {
-            range: {sheetId, startRowIndex: 55, endRowIndex: 56, startColumnIndex: totalIdx, endColumnIndex: totalIdx + 1},
+            range: {sheetId, startRowIndex: S, endRowIndex: S + 1, startColumnIndex: totalIdx, endColumnIndex: totalIdx + 1},
             cell: {userEnteredFormat: {backgroundColor: bgColor}},
             fields: 'userEnteredFormat.backgroundColor',
           }
@@ -2640,7 +2679,8 @@ async function saveEntry() {
 function findEmptyRow(bankKey) {
   const items = MONTH_DATA[bankKey] || [];
   const usedRows = new Set(items.map(it => it.rowIdx));
-  for (let r = 4; r <= 53; r++) if (!usedRows.has(r)) return r;
+  const S = SUBROW[CURRENT_MONTH] || 55;
+  for (let r = 4; r <= S - 1; r++) if (!usedRows.has(r)) return r;
   return null;
 }
 
