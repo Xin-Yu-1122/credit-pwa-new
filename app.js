@@ -3035,9 +3035,10 @@ async function renderTrends() {
 
   for (const m of months) {
     try {
+      const S = await getSubRow(m);
       const r = await retryWithAuth(() => gapi.client.sheets.spreadsheets.get({
         spreadsheetId: SHEET_ID,
-        ranges: [`${m}!A4:BL53`],
+        ranges: [`${m}!A4:BL${S - 1}`],
         fields: 'sheets.data.rowData.values(effectiveValue)',
       }));
       const rowDataArr = r.result.sheets?.[0]?.data?.[0]?.rowData || [];
@@ -3046,7 +3047,7 @@ async function renderTrends() {
       getCards().forEach(card => {
         const aIdx = colToIdx(card.col) + 1;
         const ccIdx = colToIdx(card.col) + 3;
-        for (let i = 0; i < 50; i++) {
+        for (let i = 0; i < S - 4; i++) {
           const cells = rowDataArr[i]?.values || [];
           const n = cells[aIdx]?.effectiveValue?.numberValue;
           if (n == null || n === 0) continue;
